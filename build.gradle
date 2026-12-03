@@ -766,3 +766,16 @@ tasks.named("regressionTests") {
     tasks.named("regressionTests") { dependsOn tasks.named(taskName) }
     tasks.named("check") { dependsOn tasks.named(taskName) }
 }
+
+// ClientID codecs, fixtures and connection isolation without a game client.
+tasks.register("clientIdRegressionTest", JavaExec) {
+    dependsOn tasks.named("testClasses")
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = "net.wurstclient.util.ClientIdRegressionTest"
+}
+tasks.named("test") {
+    exclude "net/wurstclient/util/ClientIdRegressionTest*"
+}
+tasks.named("regressionTests") {
+    dependsOn tasks.named("clientIdRegressionTest")
+}

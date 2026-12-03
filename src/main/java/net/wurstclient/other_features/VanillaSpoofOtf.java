@@ -49,6 +49,7 @@ import net.wurstclient.settings.CheckboxSetting;
 import net.wurstclient.settings.EnumSetting;
 import net.wurstclient.settings.TextFieldSetting;
 import net.wurstclient.util.ChatUtils;
+import net.wurstclient.util.ClientIdEmulation;
 import net.wurstclient.util.text.WText;
 
 /**
@@ -130,6 +131,13 @@ public final class VanillaSpoofOtf extends OtherFeature
 				+ "Works independently of Probe Chat Alerts; each mechanism is reported once per connection. "
 				+ "Requires enabled VanillaSpoof and Block Mod Probe Responses."),
 		false);
+	private final CheckboxSetting clientIdEmulation = new CheckboxSetting(
+		"ClientID Emulation",
+		WText.literal(
+			"Sends a synthetic ClientID 1.1.4 test fixture to every server while enabled. "
+				+ "Enable before connecting. Defers to the real ClientID mod if installed."),
+		false);
+	private final ClientIdEmulation clientId;
 	private final CheckboxSetting debugLogging = new CheckboxSetting(
 		"Advertisement Debug Logging",
 		WText.literal(
@@ -157,7 +165,13 @@ public final class VanillaSpoofOtf extends OtherFeature
 		addSetting(customRules);
 		addSetting(probeChatAlerts);
 		addSetting(probeToastAlerts);
+		addSetting(clientIdEmulation);
 		addSetting(debugLogging);
+		clientId = new ClientIdEmulation(
+			() -> isEnabled() && clientIdEmulation.isChecked(),
+			message -> log("CLIENTID " + message, "PLAY",
+				Identifier.fromNamespaceAndPath("clientid", "protocol"), null,
+				null));
 	}
 	
 	/** Legacy persisted master state, hidden from the settings GUIs. */
@@ -376,9 +390,15 @@ public final class VanillaSpoofOtf extends OtherFeature
 		}
 	}
 	
-	/** Clears transient query state when a connection closes. */
-	public static void onDisconnect(Connection connection)
+	public void observeClientIdIncoming(Connection connection, Packet<?> packet)
 	{
+		clientId.observeIncoming(connection, packet);
+	}
+	
+	/** Clears transient query state when a connection closes. */
+	public void onDisconnect(Connection connection)
+	{
+		clientId.disconnect(connection);
 		ConnectionState state = CONNECTIONS.remove(connection);
 		if(state != null && MC != null)
 			MC.execute(() -> {
@@ -396,16 +416,15 @@ public final class VanillaSpoofOtf extends OtherFeature
 	 */
 	public Packet<?> filterOutgoing(Connection connection, Packet<?> packet)
 	{
-		if(!isEnabled())
-			return packet;
-		
+		clientId.observe(connection, packet);
 		if(packet instanceof ServerboundCustomPayloadPacket customPacket)
 		{
 			String phase = phaseOf(connection);
 			CustomPacketPayload payload = customPacket.payload();
 			Identifier id = payload.type().id();
 			
-			if(payload instanceof BrandPayload && spoofVanillaBrand.isChecked())
+			if(isEnabled() && payload instanceof BrandPayload
+				&& spoofVanillaBrand.isChecked())
 			{
 				String currentBrand = ((BrandPayload)payload).brand();
 				if("vanilla".equals(currentBrand))
@@ -419,17 +438,27 @@ public final class VanillaSpoofOtf extends OtherFeature
 			}
 			
 			if(payload instanceof RegistrationPayload registration)
-				return filterRegistration(customPacket, registration, phase);
+				return filterRegistration(connection, customPacket,
+					registration, phase);
 			
 			if(payload instanceof CommonRegisterPayload registration)
-				return filterCommonRegistration(customPacket, registration,
-					phase);
+				return filterCommonRegistration(connection, customPacket,
+					registration, phase);
 				
 			// The negotiated version frame contains no mod channel list. Keep
 			// the transport handshake intact while filtering its registrations.
 			if(payload instanceof CommonVersionPayload)
 				return packet;
 			
+			Boolean emulation = clientId.allowPayload(connection, id);
+			if(emulation != null)
+			{
+				log(emulation ? "CLIENTID PAYLOAD ALLOW"
+					: "CLIENTID PAYLOAD BLOCK", phase, id, null, null);
+				return emulation ? packet : null;
+			}
+			if(!isEnabled())
+				return packet;
 			if(isOptionalChannel(id) && shouldBlockPayload(id))
 			{
 				log("PAYLOAD BLOCK", phase, id, null, null);
@@ -440,26 +469,24 @@ public final class VanillaSpoofOtf extends OtherFeature
 			return packet;
 		}
 		
-		if(packet instanceof ServerboundCustomQueryAnswerPacket answer)
+		if(isEnabled()
+			&& packet instanceof ServerboundCustomQueryAnswerPacket answer)
 			return filterLoginAnswer(connection, answer, phaseOf(connection));
 		
 		return packet;
 	}
 	
-	private Packet<?> filterRegistration(ServerboundCustomPayloadPacket packet,
-		RegistrationPayload registration, String phase)
+	private Packet<?> filterRegistration(Connection connection,
+		ServerboundCustomPayloadPacket packet, RegistrationPayload registration,
+		String phase)
 	{
-		if(!hideModCapabilities.isChecked()
-			&& !filterPluginRegistration.isChecked())
-			return packet;
-		
 		List<Identifier> allowed =
 			new ArrayList<>(registration.channels().size());
 		boolean hideKnown = hideModCapabilities.isChecked()
 			|| filterPluginRegistration.isChecked();
 		for(Identifier channel : registration.channels())
 		{
-			if(!shouldBlockCapability(channel, hideKnown))
+			if(!shouldBlockCapability(connection, channel, hideKnown))
 			{
 				allowed.add(channel);
 				log("CAPABILITY ALLOW", phase, channel, null, null);
@@ -482,17 +509,15 @@ public final class VanillaSpoofOtf extends OtherFeature
 			new RegistrationPayload(registration.type(), List.copyOf(allowed)));
 	}
 	
-	private Packet<?> filterCommonRegistration(
+	private Packet<?> filterCommonRegistration(Connection connection,
 		ServerboundCustomPayloadPacket packet,
 		CommonRegisterPayload registration, String phase)
 	{
-		if(!hideModCapabilities.isChecked())
-			return packet;
-		
 		Set<Identifier> allowed = new HashSet<>();
 		for(Identifier channel : registration.channels())
 		{
-			if(!shouldBlockCapability(channel))
+			if(!shouldBlockCapability(connection, channel,
+				hideModCapabilities.isChecked()))
 			{
 				allowed.add(channel);
 				log("CAPABILITY ALLOW", phase, channel, null, null);
@@ -554,9 +579,14 @@ public final class VanillaSpoofOtf extends OtherFeature
 				|| blockModHandshakes.isChecked());
 	}
 	
-	private boolean shouldBlockCapability(Identifier channel)
+	private boolean shouldBlockCapability(Connection connection,
+		Identifier channel, boolean hideKnown)
 	{
-		return shouldBlockCapability(channel, hideModCapabilities.isChecked());
+		Boolean emulation = clientId.allow(connection, channel);
+		if(emulation != null)
+			return !emulation;
+		return isEnabled() && hideKnown
+			&& shouldBlockCapability(channel, hideKnown);
 	}
 	
 	private boolean shouldBlockCapability(Identifier channel, boolean hideKnown)

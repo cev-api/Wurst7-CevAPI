@@ -68,6 +68,8 @@ public abstract class ConnectionMixin
 			packet, "S2C", "INBOUND_CONNECTION", connection);
 		UiUtilsServerFingerprintCollector.onIncomingPacket(connection, packet);
 		VanillaSpoofOtf.onIncomingPacket(connection, packet);
+		WurstClient.INSTANCE.getOtfs().vanillaSpoofOtf
+			.observeClientIdIncoming(connection, packet);
 	}
 	
 	@Inject(
@@ -183,7 +185,8 @@ public abstract class ConnectionMixin
 			new VanillaSpoofOutboundHandler(
 				packet -> WurstClient.INSTANCE.getOtfs().vanillaSpoofOtf
 					.filterOutgoing(connection, packet),
-				() -> VanillaSpoofOtf.onDisconnect(connection)));
+				() -> WurstClient.INSTANCE.getOtfs().vanillaSpoofOtf
+					.onDisconnect(connection)));
 	}
 	
 	@Inject(
@@ -212,7 +215,7 @@ public abstract class ConnectionMixin
 						.getPacketListener(),
 					reason.getString());
 		MovementPacketCompat.reset(connection);
-		VanillaSpoofOtf.onDisconnect(connection);
+		WurstClient.INSTANCE.getOtfs().vanillaSpoofOtf.onDisconnect(connection);
 	}
 	
 	@Inject(
@@ -232,7 +235,7 @@ public abstract class ConnectionMixin
 						.getPacketListener(),
 					details.reason().getString());
 		MovementPacketCompat.reset(connection);
-		VanillaSpoofOtf.onDisconnect(connection);
+		WurstClient.INSTANCE.getOtfs().vanillaSpoofOtf.onDisconnect(connection);
 	}
 	
 	@com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation(
